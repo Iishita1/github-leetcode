@@ -1,0 +1,35 @@
+name: Sync LeetCode Solutions
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"   # every 6 hours
+  workflow_dispatch:         # manual trigger from the Actions tab
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout agent repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run sync agent
+        env:
+          LEETCODE_USERNAME: ${{ secrets.LEETCODE_USERNAME }}
+          LEETCODE_SESSION: ${{ secrets.LEETCODE_SESSION }}
+          LEETCODE_CSRF_TOKEN: ${{ secrets.LEETCODE_CSRF_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          TARGET_REPO_OWNER: ${{ secrets.TARGET_REPO_OWNER }}
+          TARGET_REPO_NAME: ${{ secrets.TARGET_REPO_NAME }}
+          TARGET_BRANCH: ${{ secrets.TARGET_BRANCH || 'main' }}
+          RECENT_LIMIT: "100"
+          DRY_RUN: "false"
+        run: python sync.py
