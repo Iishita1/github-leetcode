@@ -5,12 +5,9 @@ LeetCode → GitHub Sync Agent
 Polls LeetCode for recent *Accepted* submissions and pushes them to a
 configurable GitHub repository.
 
-Targets:
-- Only Accepted submissions are recorded (failed attempts are ignored).
-- Pushes go to TARGET_REPO, which can be different from the repo hosting
-  this agent.
-- Rewrites a problem's solution only when a newer accepted submission
-  has different code (compared by SHA-256 hash), avoiding redundant commits.
+- Only Accepted submissions are recorded (failed attempts ignored).
+- Pushes go to TARGET_REPO (can be different from this agent repo).
+- Rewrites a solution only when newer accepted code differs (SHA-256 hash).
 """
 
 import base64
@@ -18,7 +15,6 @@ import hashlib
 import json
 import os
 import sys
-import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -44,7 +40,6 @@ GITHUB_API = "https://api.github.com"
 
 STATE_FILE = Path("synced_submissions.json")
 
-# Language → file extension mapping
 LANG_EXT = {
     "cpp": "cpp", "c++": "cpp", "java": "java", "python": "py",
     "python3": "py", "c": "c", "c#": "cs", "javascript": "js",
@@ -58,7 +53,6 @@ LANG_EXT = {
 # LeetCode client
 # ──────────────────────────────────────────────────────────────
 def leetcode_graphql(query: str, variables: Dict[str, Any]) -> Dict[str, Any]:
-    """Send a GraphQL request to LeetCode with session authentication."""
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0 (compatible; LeetCodeSyncAgent/1.0)",
@@ -77,7 +71,8 @@ def leetcode_graphql(query: str, variables: Dict[str, Any]) -> Dict[str, Any]:
         cookies=cookies,
         timeout=30,
     )
-    resp.raise_for_status()
+    if not resp.ok:
+        raise RuntimeError(f"LeetCode HTTP {resp.status_code}: {resp.text[:300]}")
     payload = resp.json()
     if "errors" in payload:
         raise RuntimeError(f"LeetCode GraphQL error: {payload['errors']}")
@@ -85,7 +80,6 @@ def leetcode_graphql(query: str, variables: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def fetch_recent_accepted(limit: int = 100) -> List[Dict[str, Any]]:
-    """Fetch recent Accepted submissions for the configured user."""
     query = """
     query recentAcSubmissions($username: String!, $limit: Int!) {
       recentAcSubmissionList(username: $username, limit: $limit) {
@@ -98,12 +92,10 @@ def fetch_recent_accepted(limit: int = 100) -> List[Dict[str, Any]]:
     """
     data = leetcode_graphql(query, {"username": LEETCODE_USERNAME, "limit": limit})
     subs = data.get("recentAcSubmissionList", []) or []
-    # Defensive filter: keep only entries that have the fields we need.
     return [s for s in subs if s.get("id") and s.get("titleSlug")]
 
 
 def fetch_submission_details(submission_id: str) -> Optional[Dict[str, Any]]:
-    """Fetch full code + language + problem metadata for one submission."""
     query = """
     query submissionDetails($submissionId: ID!) {
       submissionDetail(submissionId: $submissionId) {
@@ -133,27 +125,23 @@ def github_headers() -> Dict[str, str]:
 
 
 def github_get_file(path: str) -> Optional[Dict[str, Any]]:
-    """Return the file metadata (including sha) if it exists, else None."""
     url = f"{GITHUB_API}/repos/{TARGET_OWNER}/{TARGET_REPO}/contents/{path}"
     resp = requests.get(url, headers=github_headers(), params={"ref": TARGET_BRANCH})
     if resp.status_code == 404:
         return None
-    resp.raise_for_status()
+    if not resp.ok:
+        raise RuntimeError(
+            f"GitHub GET {path} failed ({resp.status_code}): {resp.text[:300]}"
+        )
     return resp.json()
 
 
 def github_upsert_file(path: str, content: str, message: str) -> bool:
-    """
-    Create or update a file in the target repository.
-    Returns True if a commit was made, False if content was unchanged.
-    """
     existing = github_get_file(path)
     encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
 
     if existing:
-        # If the content is identical (same sha), skip.
         existing_sha = existing.get("sha")
-        # Compare by decoding existing content
         existing_b64 = existing.get("content", "").replace("\n", "")
         if existing_b64 == encoded:
             return False
@@ -164,44 +152,44 @@ def github_upsert_file(path: str, content: str, message: str) -> bool:
             "sha": existing_sha,
             "branch": TARGET_BRANCH,
         }
-        url = f"{GITHUB_API}/repos/{TARGET_OWNER}/{TARGET_REPO}/contents/{path}"
-        resp = requests.put(url, headers=github_headers(), json=payload)
-        resp.raise_for_status()
-        return True
     else:
         payload = {
             "message": message,
             "content": encoded,
             "branch": TARGET_BRANCH,
         }
-        url = f"{GITHUB_API}/repos/{TARGET_OWNER}/{TARGET_REPO}/contents/{path}"
-        resp = requests.put(url, headers=github_headers(), json=payload)
-        resp.raise_for_status()
-        return True
+
+    url = f"{GITHUB_API}/repos/{TARGET_OWNER}/{TARGET_REPO}/contents/{path}"
+    resp = requests.put(url, headers=github_headers(), json=payload)
+    if not resp.ok:
+        raise RuntimeError(
+            f"GitHub PUT {path} failed ({resp.status_code}): {resp.text[:300]}"
+        )
+    return True
 
 
 # ──────────────────────────────────────────────────────────────
-# State management
+# State management (safe against empty / invalid JSON)
 # ──────────────────────────────────────────────────────────────
 def load_state() -> Dict[str, Dict[str, str]]:
-    """Load synced_submissions.json: {titleSlug: {submissionId, codeHash}}."""
     if not STATE_FILE.exists():
         return {}
 
     raw = STATE_FILE.read_text(encoding="utf-8").strip()
     if not raw:
+        print("  [warn] synced_submissions.json is empty; starting fresh")
         return {}
 
     try:
         data = json.loads(raw)
         return data if isinstance(data, dict) else {}
     except json.JSONDecodeError:
-        print("  [warn] synced_submissions.json was invalid/empty; starting fresh")
+        print("  [warn] synced_submissions.json was invalid JSON; starting fresh")
         return {}
 
 
 def save_state(state: Dict[str, Dict[str, str]]) -> None:
-    STATE_FILE.write_text(json.dumps(state, indent=2, sort_keys=True))
+    STATE_FILE.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
 
 
 # ──────────────────────────────────────────────────────────────
@@ -212,7 +200,6 @@ def code_hash(code: str) -> str:
 
 
 def latest_per_problem(subs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Keep only the most recent Accepted submission per problem."""
     latest: Dict[str, Dict[str, Any]] = {}
     for s in subs:
         slug = s["titleSlug"]
@@ -222,11 +209,9 @@ def latest_per_problem(subs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def sync_problem(sub: Dict[str, Any], state: Dict[str, Dict[str, str]]) -> None:
-    """Process one accepted submission and push if it's new/different."""
     slug = sub["titleSlug"]
     sub_id = str(sub["id"])
 
-    # If we already processed this exact submission ID, skip.
     prev = state.get(slug)
     if prev and prev.get("submissionId") == sub_id:
         print(f"  [skip] {slug}: submission {sub_id} already synced")
@@ -267,7 +252,6 @@ def sync_problem(sub: Dict[str, Any], state: Dict[str, Dict[str, str]]) -> None:
 
 
 def main() -> int:
-    # Validate configuration
     missing = []
     for name, val in [
         ("LEETCODE_USERNAME", LEETCODE_USERNAME),
