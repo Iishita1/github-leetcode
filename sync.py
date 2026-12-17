@@ -185,9 +185,19 @@ def github_upsert_file(path: str, content: str, message: str) -> bool:
 # ──────────────────────────────────────────────────────────────
 def load_state() -> Dict[str, Dict[str, str]]:
     """Load synced_submissions.json: {titleSlug: {submissionId, codeHash}}."""
-    if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text())
-    return {}
+    if not STATE_FILE.exists():
+        return {}
+
+    raw = STATE_FILE.read_text(encoding="utf-8").strip()
+    if not raw:
+        return {}
+
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        print("  [warn] synced_submissions.json was invalid/empty; starting fresh")
+        return {}
 
 
 def save_state(state: Dict[str, Dict[str, str]]) -> None:
