@@ -2,8 +2,17 @@ name: Sync LeetCode Solutions
 
 on:
   schedule:
-    - cron: "0 */6 * * *"   # every 6 hours
-  workflow_dispatch:         # manual trigger from the Actions tab
+    - cron: "0 */6 * * *"   # every 6 hours (UTC)
+  workflow_dispatch:         # allows manual trigger from Actions tab
+
+# Prevent overlapping runs from causing git push conflicts
+concurrency:
+  group: leetcode-sync
+  cancel-in-progress: false
+
+# Needed so the workflow can commit synced_submissions.json back to this agent repo
+permissions:
+  contents: write
 
 jobs:
   sync:
@@ -33,3 +42,19 @@ jobs:
           RECENT_LIMIT: "100"
           DRY_RUN: "false"
         run: python sync.py
+
+      - name: Commit updated sync state
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ -f synced_submissions.json ]; then
+            git add synced_submissions.json
+          fi
+
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update synced submissions state"
+            git push
+          else
+            echo "No state changes to commit."
+          fi
